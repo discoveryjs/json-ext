@@ -170,7 +170,9 @@ describe('parseChunked()', () => {
                 'tru': /Unexpected end of JSON input|Unexpected identifier/,
                 'fals': /Unexpected end of JSON input|Unexpected identifier/,
                 '1.': /Unterminated fractional number|Invalid digits after decimal point|Unexpected end of JSON input/,
-                '1e': /Exponent part is missing a number|Unable to parse JSON string|Unexpected end of JSON input/
+                '1e': /Exponent part is missing a number|Unable to parse JSON string|Unexpected end of JSON input/,
+                '{"a":[1': /Expected ',' or ']' after array element in JSON at position 7|Unexpected end of JSON input|Expected ']'/,
+                '{"a":{"b":': /Unexpected end of JSON input|Unexpected EOF/
             };
 
             for (const [json, regex] of Object.entries(cases)) {
@@ -181,6 +183,108 @@ describe('parseChunked()', () => {
                     )
                 );
             }
+        });
+
+        describe('unclosed array or object at the end of input', () => {
+            const cases = {
+                '[': /Unexpected end of JSON input|Unexpected EOF/,
+                '[ \n': /Unexpected end of JSON input|Unexpected EOF/,
+                '{': /Expected property name or '}' in JSON at position 1|Unexpected end of JSON input|Unexpected EOF|Expected '}'/,
+                '[[': /Unexpected end of JSON input|Unexpected EOF/,
+                '{"a":[': /Unexpected end of JSON input|Unexpected EOF/,
+                '{"a":{': /Expected property name or '}' in JSON at position 6|Unexpected end of JSON input|Unexpected EOF|Expected '}'/,
+                '[{}': /Expected ',' or ']' after array element in JSON at position 3|Unexpected end of JSON input|Expected ']'/,
+                '[[1]': /Expected ',' or ']' after array element in JSON at position 4|Unexpected end of JSON input|Expected ']'/,
+                '[1,[2] ': /Expected ',' or ']' after array element in JSON at position 7|Unexpected end of JSON input|Expected ']'/,
+                '{"a":{}': /Expected ',' or '}' after property value in JSON at position 7|Unexpected end of JSON input|Expected '}'/,
+                '{"a":[1,2]': /Expected ',' or '}' after property value in JSON at position 10|Unexpected end of JSON input|Expected '}'/,
+                '[{"id":1},{"id":2}\n': /Expected ',' or ']' after array element in JSON at position 19|Unexpected end of JSON input|Expected ']'/,
+                '{"ключ":{}': /Expected ',' or '}' after property value in JSON at position 10|Unexpected end of JSON input|Expected '}'/,
+                '["😀",{}': /Expected ',' or ']' after array element in JSON at position 8|Unexpected end of JSON input|Expected ']'/
+            };
+
+            for (const [json, regex] of Object.entries(cases)) {
+                it(JSON.stringify(json) + ' in a single chunk', () =>
+                    assert.rejects(() => parse([json]), regex)
+                );
+
+                it(JSON.stringify(json) + ' in every two-way split', async () => {
+                    for (let i = 0; i <= json.length; i++) {
+                        await assert.rejects(() => parse([json.slice(0, i), json.slice(i)]), regex, `split at ${i}`);
+                    }
+                });
+
+                it(JSON.stringify(json) + ' in one char chunks', () =>
+                    assert.rejects(() => parse(split(json)), regex)
+                );
+
+                it(JSON.stringify(json) + ' in every two-way split of bytes', async () => {
+                    const bytes = Buffer.from(json);
+
+                    for (let i = 0; i <= bytes.length; i++) {
+                        await assert.rejects(() => parse([bytes.slice(0, i), bytes.slice(i)]), regex, `split at byte ${i}`);
+                    }
+                });
+            }
+
+            describe('input kinds and options', () => {
+                const json = '{"a":[1,2]';
+                const regex = cases[json];
+
+                it('Uint8Array', () =>
+                    assert.rejects(() => parse([new TextEncoder().encode(json)]), regex)
+                );
+
+                it('generator', () =>
+                    assert.rejects(() => parseChunked(function*() {
+                        yield '{"a":';
+                        yield '[1,2]';
+                    }), regex)
+                );
+
+                it('async generator', () =>
+                    assert.rejects(() => parseChunked(async function*() {
+                        yield await Promise.resolve('{"a":');
+                        yield '[1,2]';
+                    }), regex)
+                );
+
+                it('nodejs stream', () =>
+                    assert.rejects(() => parseChunked(createReadableNodejsStream(['{"a":', '[1,2]'])), regex)
+                );
+
+                it('reviver', async () => {
+                    let calls = 0;
+
+                    await assert.rejects(() => parse(['{"a":', '[1,2]'], () => calls++), regex);
+                    assert.strictEqual(calls, 0);
+                });
+
+                it('onChunk', () =>
+                    assert.rejects(() => parse(['{"a":', '[1,2]'], { onChunk() {} }), regex)
+                );
+
+                for (const mode of ['jsonl', 'auto']) {
+                    it('mode: "' + mode + '" with onRootValue', async () => {
+                        const values = [];
+
+                        await assert.rejects(() => parse(['1\n{"a":', '[1,2]'], {
+                            mode,
+                            onRootValue: value => values.push(value)
+                        }), /Expected ',' or '}' after property value in JSON at position 12|Unexpected end of JSON input|Expected '}'/);
+                        assert.deepStrictEqual(values, [1]);
+                    });
+
+                    it('mode: "' + mode + '"', () =>
+                        assert.rejects(() => parse(['1\n[', '[1]'], { mode }), /Expected ',' or ']' after array element in JSON at position 6|Unexpected end of JSON input|Expected ']'/)
+                    );
+                }
+            });
+
+            it('whitespace-only chunks after a complete nested value', async () => {
+                const actual = await parse(['{"a":[1,', '2]}', ' ', '', '\n\t']);
+                assert.deepStrictEqual(actual, { a: [1, 2] });
+            });
         });
 
         it('extra opening after root', () =>
@@ -250,6 +354,13 @@ describe('parseChunked()', () => {
             assert.rejects(
                 async () => await parse(['[{}', '{}]']),
                 /(Unexpected token {|Expected ',' or ']' after array element) in JSON at position 3|Expected ']'/
+            )
+        );
+
+        it('should fail when no comma in an object #2', () =>
+            assert.rejects(
+                async () => await parse(['{"a":{}', '"b":2}']),
+                /(Unexpected string|Expected ',' or '}' after property value) in JSON at position 7|Expected '}'/
             )
         );
     });
