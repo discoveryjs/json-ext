@@ -324,9 +324,12 @@ function createChunkParser(parseMode, reviver, onRootValue, onChunk) {
                     }
                 } else if (firstChar !== '}' && firstChar !== ']') {
                     // A nonempty container must continue with a comma or a closing bracket.
-                    // Add an invalid prefix so JSON.parse() rejects inputs such as ["[{}", "{}]"].
-                    jsonParseOffset -= 3;
-                    fragment = '[[]';
+                    // Add an invalid prefix (a previous element or member) so JSON.parse() rejects inputs
+                    // such as ["[{}", "{}]"] or ['{"a":{}', '"b":1}'] with the same error as the joined input.
+                    // This also covers the end of input, where firstChar is undefined on flush('', 0, 0)
+                    // from finish(), e.g. '{"a":{}' fails as "Expected ',' or '}' after property value".
+                    fragment = Array.isArray(value) ? '[[]' : '"":[]';
+                    jsonParseOffset -= fragment.length;
                 }
             }
         }
@@ -391,10 +394,13 @@ function createChunkParser(parseMode, reviver, onRootValue, onChunk) {
                 };
             }
         } else /* flushDepth < lastFlushDepth */ {
-            // Add missed opening brackets/parentheses
+            // Add missed opening brackets/parentheses. On EOF, finish() closes several levels at once,
+            // so an outer object gets a placeholder key to fail like JSON.parse(), e.g. '{"a":[1' -> '{"":[1'
             for (let i = lastFlushDepth - 1; i >= flushDepth; i--) {
-                jsonParseOffset--;
-                fragment = (stack[i] === STACK_OBJECT ? '{' : '[') + fragment;
+                const opening = stack[i] === STACK_ARRAY ? '[' : i === lastFlushDepth - 1 ? '{' : '{"":';
+
+                jsonParseOffset -= opening.length;
+                fragment = opening + fragment;
             }
 
             parseAndAppend(fragment, false);
@@ -637,7 +643,7 @@ function createChunkParser(parseMode, reviver, onRootValue, onChunk) {
     }
 
     function finish() {
-        if (pendingChunk !== null || (currentRootValue === NO_VALUE && parseMode !== MODE_JSONL)) {
+        if (pendingChunk !== null || lastFlushDepth > 0 || (currentRootValue === NO_VALUE && parseMode !== MODE_JSONL)) {
             // Force the `flushDepth < lastFlushDepth` branch in flush() to prepend missed
             // opening brackets/parentheses and produce a natural JSON.parse() EOF error
             flushDepth = 0;
