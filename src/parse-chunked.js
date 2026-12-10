@@ -287,6 +287,34 @@ function createChunkParser(parseMode, reviver, onRootValue, onChunk) {
         }
     }
 
+    // Check that the comma at the beginning of the text to flush (pendingChunk[0] if any, otherwise
+    // chunk[start]) is followed by a value, i.e. by something other than whitespace and the closing bracket
+    // of the container. Scan from the end, since the text before a flush point is usually the end of a value.
+    function hasValueAfterComma(chunk, start, end) {
+        const chunkStart = pendingChunk !== null ? start : start + 1;
+
+        for (let i = end - 1; i >= chunkStart; i--) {
+            const code = chunk.charCodeAt(i);
+
+            // Any char above space is not a JSON whitespace
+            if (code > 0x20 && code !== 0x5D /* ] */ && code !== 0x7D /* } */) {
+                return true;
+            }
+        }
+
+        if (pendingChunk !== null) {
+            for (let i = pendingChunk.length - 1; i > 0; i--) {
+                const code = pendingChunk.charCodeAt(i);
+
+                if (code > 0x20 && code !== 0x5D /* ] */ && code !== 0x7D /* } */) {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
     function flush(chunk, start, end) {
         let fragment = '';
         let pendingKeyStart = pendingStringStart;
@@ -314,13 +342,20 @@ function createChunkParser(parseMode, reviver, onRootValue, onChunk) {
                     : chunk[start];
 
                 if (firstChar === ',') {
-                    jsonParseOffset++;
+                    if (hasValueAfterComma(chunk, start, end)) {
+                        jsonParseOffset++;
 
-                    if (pendingChunk !== null) {
-                        pendingChunk = pendingChunk.slice(1);
-                        pendingKeyStart--;
+                        if (pendingChunk !== null) {
+                            pendingChunk = pendingChunk.slice(1);
+                            pendingKeyStart--;
+                        } else {
+                            start++;
+                        }
                     } else {
-                        start++;
+                        // Only whitespace or a closing bracket follows the comma. Keep the comma after a placeholder
+                        // element so JSON.parse() rejects inputs such as ["[1,", "]"] or ["[1,", " ,", "2]"]
+                        fragment = Array.isArray(value) ? '0' : '"":0';
+                        jsonParseOffset -= fragment.length;
                     }
                 } else if (firstChar !== '}' && firstChar !== ']') {
                     // A nonempty container must continue with a comma or a closing bracket.
@@ -590,6 +625,13 @@ function createChunkParser(parseMode, reviver, onRootValue, onChunk) {
 
                     // Move points forward when they point to current position and it's a whitespace
                     if (lastFlushPoint === i) {
+                        // With a pending chunk no flush happened yet, so this is the chunk's leading whitespace.
+                        // Keep it, since it may separate tokens split across chunks,
+                        // e.g. ["[1", " ", "2]"] must fail as "[1 2]" rather than parse as "[12]"
+                        if (pendingChunk !== null) {
+                            break;
+                        }
+
                         lastFlushPoint++;
                     }
 
