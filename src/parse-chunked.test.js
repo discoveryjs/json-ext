@@ -130,6 +130,79 @@ describe('parseChunked()', () => {
                 );
             }
         });
+
+        describe('chunk starting with whitespace after an incomplete token', () => {
+            it('whitespace-only chunk', () =>
+                assert.rejects(
+                    async () => await parse(['[1', ' ', '2]']),
+                    /(Unexpected number|Expected ',' or ']' after array element) in JSON at position 3|Expected ']'/
+                )
+            );
+
+            it('chunk starting with whitespace', () =>
+                assert.rejects(
+                    async () => await parse(['[1', ' 2]']),
+                    /(Unexpected number|Expected ',' or ']' after array element) in JSON at position 3|Expected ']'/
+                )
+            );
+
+            const cases = [
+                '[1 2]',
+                '[-1\n2.5]',
+                '[1. 5]',
+                '[1e \t5]',
+                '[tr ue]',
+                '[nu\r\nll]',
+                '{"a":fal se}',
+                '{"a":[1, 2 3]}',
+                '[[1],{"a":2 3}]',
+                // valid, whitespace must be kept or skipped without changing the result
+                '{"a" :1 , "b"\n: [ 1 , 2 ] }'
+            ];
+
+            for (const json of cases) {
+                it(JSON.stringify(json) + ' with a chunk boundary before each whitespace', async () => {
+                    let expected;
+
+                    try {
+                        expected = JSON.parse(json);
+                    } catch {}
+
+                    for (let i = 1; i < json.length; i++) {
+                        if (!/\s/.test(json[i])) {
+                            continue;
+                        }
+
+                        const wsEnd = json.slice(i).search(/\S/) + i;
+
+                        for (const chunks of [
+                            [json.slice(0, i), json.slice(i)],
+                            [json.slice(0, i), '', json.slice(i, wsEnd), '', json.slice(wsEnd)],
+                            [json.slice(0, i), ...split(json.slice(i, wsEnd)), json.slice(wsEnd)],
+                            [json.slice(0, i), json.slice(i, wsEnd), json.slice(wsEnd)].map(chunk => Buffer.from(chunk))
+                        ]) {
+                            if (expected === undefined) {
+                                await assert.rejects(() => parse(chunks), SyntaxError, JSON.stringify(chunks.map(String)));
+                            } else {
+                                assert.deepStrictEqual(await parse(chunks), expected, JSON.stringify(chunks.map(String)));
+                            }
+                        }
+                    }
+                });
+            }
+
+            it('generator', () =>
+                assert.rejects(() => parseChunked(function*() {
+                    yield '[tr';
+                    yield ' ';
+                    yield 'ue]';
+                }), SyntaxError)
+            );
+
+            it('nodejs stream', () =>
+                assert.rejects(() => parseChunked(createReadableNodejsStream(['{"a":1', '\n', '2}'])), SyntaxError)
+            );
+        });
     });
 
     describe('errors', () => {
@@ -159,7 +232,7 @@ describe('parseChunked()', () => {
                 '': /Unexpected end of JSON input|Unexpected EOF/,
                 ' ': /Unexpected end of JSON input|Unexpected EOF/,
                 '{"a":1': /Expected ',' or '}' after property value in JSON|Unexpected end of JSON input|Expected '}'/,
-                '{"a":1,': /Expected property name or '}'|Unexpected end of JSON input|Expected '}'/,
+                '{"a":1,': /Expected property name or '}'|Expected double-quoted property name|Unexpected end of JSON input|Expected '}'|Property name must be a string literal/,
                 '{"a":': /Unexpected end of JSON input|Unexpected end of JSON input|Unexpected EOF/,
                 '{"a"': /Expected ':' after property name in JSON|Expected ':' before value in object property definition|Unexpected end of JSON input/,
                 '{"a",': /Expected ':' after property name in JSON|Expected ':' before value in object property definition|Unexpected token }/, // FIXME: "Unexpected token }" is confusing error in old V8, because of `{"a"}`
@@ -207,7 +280,7 @@ describe('parseChunked()', () => {
         it('abs pos across chunks #3 (whitespaces)', () =>
             assert.rejects(
                 async () => await parse(['[{"test" ', ' ', ' :"hello"} ', ' ', ',', ' ', ',}']),
-                /Unexpected token , in JSON at position 24|Unexpected token ','(, "\[,}" is not valid JSON)?$/
+                /Unexpected token , in JSON at position 24|Unexpected token ','(, "\[ ,}" is not valid JSON)?$/
             )
         );
 
@@ -231,6 +304,32 @@ describe('parseChunked()', () => {
                 /Expected property name or '}' in JSON at position 1|Unexpected token , in JSON at position 1|Expected '}'/
             )
         );
+
+        for (const chunks of [
+            ['[1,', ']'],
+            ['[1', ' ,', ']'],
+            ['[1,', ' ,', '2]'],
+            ['[1,\r', '\n,', '2]'],
+            ['{"a":1,', '}'],
+            ['{"a":1,', ' ,', '"b":2}'],
+            ['[[1]', ', ]'],
+            ['{"a":{}', ', }']
+        ]) {
+            it('should fail when a comma is followed by no value ' + JSON.stringify(chunks), () =>
+                assert.rejects(() => parse(chunks), SyntaxError)
+            );
+        }
+
+        it('should fail when a comma is followed by a closing bracket', async () => {
+            await assert.rejects(
+                () => parse(['[1,', ']']),
+                /Unexpected token (\] in JSON at position 3|']')|Unexpected comma at the end of array expression/
+            );
+            await assert.rejects(
+                () => parse(['{"a":1,', '}']),
+                /(Unexpected token }|Expected double-quoted property name) in JSON at position 7|Property name must be a string literal/
+            );
+        });
 
         it('should fail when no comma in an object', () =>
             assert.rejects(
