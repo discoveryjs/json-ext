@@ -1363,6 +1363,54 @@ describe('parseChunked()', () => {
         }
     });
 
+    describe('large objects split into many chunks', () => {
+        it('should not enumerate the keys of the current object on every chunk', async () => {
+            const size = 20000;
+            const json = JSON.stringify({ data: Object.fromEntries(
+                Array.from({ length: size }, (_, i) => ['key' + i, i])
+            ) });
+            const chunks = split(json, 1024);
+            const objectKeys = Object.keys;
+            let enumeratedKeys = 0;
+
+            Object.keys = function(value) {
+                const keys = objectKeys(value);
+                enumeratedKeys += keys.length;
+                return keys;
+            };
+
+            let actual;
+            try {
+                actual = await parse(chunks);
+            } finally {
+                Object.keys = objectKeys;
+            }
+
+            assert.deepStrictEqual(actual, JSON.parse(json));
+            // Enumerating the growing object on every chunk costs about size * chunks / 2 keys
+            assert.ok(enumeratedKeys < size * 2, `enumerated ${enumeratedKeys} keys for ${chunks.length} chunks`);
+        });
+
+        for (const [title, hide] of [
+            ['removing', (object, key) => delete object[key]],
+            ['hiding', (object, key) => Object.defineProperty(object, key, { enumerable: false })]
+        ]) {
+            it('checks the exposed object again after ' + title + ' all its keys', async () => {
+                const chunks = ['{"a":1,', '"b":2,', '"c":3}'];
+
+                await assert.rejects(() => parse(chunks, {
+                    onChunk(chunkParsed, chunk, pending, { currentRootValue }) {
+                        if (chunk === chunks[1]) {
+                            for (const key of Object.keys(currentRootValue)) {
+                                hide(currentRootValue, key);
+                            }
+                        }
+                    }
+                }), SyntaxError);
+            });
+        }
+    });
+
     describe('should not fail on very long arrays (stack overflow)', () => {
         it('the same depth', async () => {
             const size = 150000;
