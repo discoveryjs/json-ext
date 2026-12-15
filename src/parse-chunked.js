@@ -1,5 +1,7 @@
 import { isIterable } from './utils.js';
 
+const { propertyIsEnumerable } = Object.prototype;
+
 const NO_VALUE = Symbol('empty');
 const STACK_OBJECT = 1;
 const STACK_ARRAY = 2;
@@ -57,6 +59,26 @@ function resolveParseMode(mode) {
         default:
             throw new TypeError('Invalid options: `mode` should be "json", "jsonl", or "auto"');
     }
+}
+
+// Checking a remembered key avoids Object.keys() on every chunk, which is quadratic for large objects.
+// The full check still runs when that key is gone, e.g. removed by an onChunk callback.
+function isNonEmpty(cursor) {
+    const { value } = cursor;
+
+    if (Array.isArray(value)) {
+        return value.length !== 0;
+    }
+
+    if (cursor.knownKey !== null && propertyIsEnumerable.call(value, cursor.knownKey)) {
+        return true;
+    }
+
+    const keys = Object.keys(value);
+
+    cursor.knownKey = keys.length !== 0 ? keys[0] : null;
+
+    return keys.length !== 0;
 }
 
 function parseChunkedOptions(value) {
@@ -303,10 +325,7 @@ function createChunkParser(parseMode, reviver, onRootValue, onChunk) {
         // Handle the separator while the sources are separate. Reading or slicing the
         // joined fragment here could flatten it before its JSON.parse() wrappers are added.
         if (lastFlushDepth !== 0) {
-            const { value } = currentRootValueCursor;
-            const expectComma = Array.isArray(value)
-                ? value.length !== 0
-                : Object.keys(value).length !== 0;
+            const expectComma = isNonEmpty(currentRootValueCursor);
 
             if (expectComma) {
                 const firstChar = pendingChunk !== null
@@ -359,7 +378,8 @@ function createChunkParser(parseMode, reviver, onRootValue, onChunk) {
                 currentRootValueCursor = {
                     value: currentRootValue,
                     key: null,
-                    prev: null
+                    prev: null,
+                    knownKey: null
                 };
             } else {
                 parseAndAppend(fragment, true);
@@ -387,7 +407,8 @@ function createChunkParser(parseMode, reviver, onRootValue, onChunk) {
                 currentRootValueCursor = {
                     value,
                     key,
-                    prev: currentRootValueCursor
+                    prev: currentRootValueCursor,
+                    knownKey: null
                 };
             }
         } else /* flushDepth < lastFlushDepth */ {
